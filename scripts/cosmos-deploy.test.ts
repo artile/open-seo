@@ -67,7 +67,11 @@ elif [[ "$url" == */access/apps/app-1 && "$method" == "PUT" ]]; then
   touch "$(dirname "$0")/access401"
   (( want_code )) && printf '200'
 elif [[ "$url" == */access/apps/app-1 ]]; then
-  printf '{"success":true,"result":{"id":"app-1","name":"open-seo selfhost","domain":"seo.warmdevs.com","type":"self_hosted"}}'
+  if [[ -f "$(dirname "$0")/access401" ]]; then
+    printf '{"success":true,"result":{"id":"app-1","name":"open-seo selfhost","domain":"seo.warmdevs.com","type":"self_hosted","service_auth_401_redirect":true}}'
+  else
+    printf '{"success":true,"result":{"id":"app-1","name":"open-seo selfhost","domain":"seo.warmdevs.com","type":"self_hosted","service_auth_401_redirect":false}}'
+  fi
 else
   exit 3
 fi

@@ -119,21 +119,26 @@ app_id=$(node -e '
   );
   if (app?.id) process.stdout.write(app.id);
 ' "$cf_apps")
-if [[ -n $app_id ]]; then
-  app_json=$(curl -sS -K "$cf_curl_cfg" \
-    "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
-  put_payload=$(node -e '
-    const d = JSON.parse(process.argv[1]);
-    const r = d?.result ?? {};
-    const body = { ...r, service_auth_401_redirect: true };
-    delete body.id; delete body.uid; delete body.aud; delete body.created_at; delete body.updated_at;
-    process.stdout.write(JSON.stringify(body));
-  ' "$app_json")
-  put_code=$(curl -sS -K "$cf_curl_cfg" -o /dev/null -w '%{http_code}' \
-    -X PUT \
-    -H 'Content-Type: application/json' \
-    -d "$put_payload" \
-    "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
-  [[ $put_code == 200 ]] || fail "Failed to enable service_auth_401_redirect on Access app (HTTP ${put_code})."
-fi
+[[ -n $app_id ]] || fail 'Access application for seo.warmdevs.com not found.'
+app_json=$(curl -sS -K "$cf_curl_cfg" \
+  "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
+put_payload=$(node -e '
+  const d = JSON.parse(process.argv[1]);
+  const r = d?.result ?? {};
+  const body = { ...r, service_auth_401_redirect: true };
+  delete body.id; delete body.uid; delete body.aud; delete body.created_at; delete body.updated_at;
+  process.stdout.write(JSON.stringify(body));
+' "$app_json")
+put_code=$(curl -sS -K "$cf_curl_cfg" -o /dev/null -w '%{http_code}' \
+  -X PUT \
+  -H 'Content-Type: application/json' \
+  -d "$put_payload" \
+  "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
+[[ $put_code == 200 ]] || fail "Failed to enable service_auth_401_redirect on Access app (HTTP ${put_code})."
+app_verify=$(curl -sS -K "$cf_curl_cfg" \
+  "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
+node -e '
+  const d = JSON.parse(process.argv[1]);
+  if (!d?.success || d?.result?.service_auth_401_redirect !== true) process.exit(1);
+' "$app_verify" || fail 'Verification failed: service_auth_401_redirect is not true on Access app.'
 printf '%s\n' 'Deployment and edge hardening completed.'

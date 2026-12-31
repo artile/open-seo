@@ -152,7 +152,8 @@ export async function verifyBudgetApproval(input: Call & BudgetGuard) {
   if (exp <= checkedAt) return false;
   if (db) {
     try {
-      return await consumeNonceInDb(db, nonce, exp, checkedAt);
+      const claimed = await consumeNonceInDb(db, nonce, exp, checkedAt);
+      return claimed && exp > Math.floor(Date.now() / 1000);
     } catch {
       return false;
     }
