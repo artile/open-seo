@@ -5,6 +5,7 @@ import * as CfWorkers from "@distilled.cloud/cloudflare/workers";
 import * as ZeroTrust from "@distilled.cloud/cloudflare/zero-trust";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
+import * as Stream from "effect/Stream";
 import * as Effect from "effect/Effect";
 import { Redacted } from "effect";
 import { unstable_readConfig } from "wrangler";
@@ -188,6 +189,45 @@ const optionalSecret = (name: string) =>
     Config.map((value) => Redacted.make(Redacted.value(value).trim())),
   );
 
+// Access rules reference token UUIDs. Resolve Client IDs against this
+// account only when needed, without ever fetching a client secret.
+const resolveServiceTokenIds = (accountId: string) =>
+  Effect.gen(function* () {
+    const ids = (yield* optionalVar("ACCESS_SERVICE_TOKEN_IDS"))
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const tokens = ids.some((id) => id.endsWith(".access"))
+      ? yield* ZeroTrust.listAccessServiceTokensForAccount
+          .items({ accountId })
+          .pipe(
+            Stream.runCollect,
+            Effect.catch(() =>
+              Effect.die(
+                new Error(
+                  "Cannot resolve Client IDs. Check Access Service Tokens read permission on this account.",
+                ),
+              ),
+            ),
+          )
+      : [];
+    const resolved = new Set<string>();
+    for (const id of ids) {
+      const uuid = id.endsWith(".access")
+        ? tokens.find((token) => token.clientId === id)?.id
+        : id;
+      if (!uuid || !z.guid().safeParse(uuid).success) {
+        return yield* Effect.die(
+          new Error(
+            "ACCESS_SERVICE_TOKEN_IDS must list token UUIDs or existing Client IDs for this account.",
+          ),
+        );
+      }
+      resolved.add(uuid);
+    }
+    return [...resolved];
+  });
+
 const accessScopeHint =
   " (if this is a permissions error, re-run `pnpm alchemy login deploy/alchemy/alchemy.run.ts --configure`, answer yes to “Customize OAuth scopes?”, and select access:write alongside the defaults)";
 
@@ -299,6 +339,7 @@ const resolveSelfHostAccess = (
         domain: `${workerName(stage)}.${subdomain}`,
         extraDomain: customDomain || undefined,
         emails: allowedEmails,
+        serviceTokenIds: yield* resolveServiceTokenIds(accountId),
         managedOAuth: true,
       });
       policyAud = application.aud;
@@ -378,6 +419,8 @@ const resolveWorkerLimits = (stage: string, selfHost: boolean) =>
 // an `--env-file`, which the alchemy CLI loads into Config, NOT process.env;
 // the production workflow exports them as job/step env instead.
 const dataEnv = {
+  ACCESS_ALLOWED_SERVICE_TOKENS: optionalVar("ACCESS_ALLOWED_SERVICE_TOKENS"),
+  OPENSEO_MCP_SOFT_BUDGET_GUARD: optionalVar("OPENSEO_MCP_SOFT_BUDGET_GUARD"),
   // AUTH_MODE, DATABASE_PROVIDER, BETTER_AUTH_URL, TEAM_DOMAIN, POLICY_AUD,
   // and OPENSEO_OPERATOR_SECRET are stage-dependent and set in the stack body
   // below, which also replaces an unset BETTER_AUTH_SECRET in password mode.

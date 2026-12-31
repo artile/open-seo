@@ -64,6 +64,7 @@ export const emailAccessGate = (options: {
   /** A second hostname (a self-host's CUSTOM_DOMAIN) the same app protects. */
   extraDomain?: string;
   emails: string[];
+  serviceTokenIds?: string[];
   /** Turn on Access Managed OAuth so MCP clients can sign in. */
   managedOAuth?: boolean;
 }) =>
@@ -73,6 +74,20 @@ export const emailAccessGate = (options: {
       decision: "allow",
       include: options.emails.map((email) => ({ email: { email } })),
     });
+    const policies = [allow.policyId];
+    if (options.serviceTokenIds?.length) {
+      const services = yield* Cloudflare.Access.Policy(
+        "SelfHostServiceTokens",
+        {
+          name: `${options.applicationName} service tokens`,
+          decision: "non_identity",
+          include: options.serviceTokenIds.map((tokenId) => ({
+            serviceToken: { tokenId },
+          })),
+        },
+      );
+      policies.push(services.policyId);
+    }
     return yield* Cloudflare.Access.Application(options.applicationId, {
       type: "self_hosted",
       name: options.applicationName,
@@ -85,7 +100,7 @@ export const emailAccessGate = (options: {
             { type: "public", uri: options.extraDomain },
           ]
         : undefined,
-      policies: [allow.policyId],
+      policies,
       // Lets CLI and desktop MCP clients register localhost callbacks.
       // Unset fields (HTTPS redirect URIs, token lifetimes) keep whatever is
       // set in the dashboard.

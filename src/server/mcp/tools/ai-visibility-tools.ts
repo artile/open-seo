@@ -4,6 +4,7 @@ import type { BillingCustomerContext } from "@/server/billing/subscription";
 import type { AiVisibilityService } from "@/server/features/ai-visibility/services/AiVisibilityService";
 import { AiVisibilityError } from "@/server/features/ai-visibility/services/aiVisibilityErrors";
 import { buildProjectMeta } from "@/server/mcp/context";
+import { checkAiBudget } from "@/server/mcp/budget-guard";
 import { mcpResponse } from "@/server/mcp/formatters";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
 import {
@@ -37,12 +38,7 @@ import {
   aiPromptResearchOutput,
 } from "./ai-visibility-output-schemas";
 
-function runNextAction(run: {
-  failureNotice: { title: string; detail: string } | null;
-  status: string;
-  id: string;
-  pollAfterSeconds: number;
-}) {
+function runNextAction(run: z.infer<typeof aiRunOutput>) {
   if (run.status === "queued" || run.status === "running")
     return `Next read after ${run.pollAfterSeconds}s with get_ai_visibility_run; do not submit another check to poll.`;
   const notice = run.failureNotice;
@@ -109,6 +105,8 @@ function defineAiTool<
         try {
           const { AiVisibilityService: service } =
             await import("@/server/features/ai-visibility/services/AiVisibilityService");
+          const err = await checkAiBudget(context, options.name, args, service);
+          if (err) return err;
           const data = options.output.parse(
             await options.execute(
               service,

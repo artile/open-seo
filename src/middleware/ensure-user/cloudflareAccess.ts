@@ -59,9 +59,23 @@ export async function resolveCloudflareAccessContext(
   const userId = typeof payload.sub === "string" ? payload.sub : null;
   const userEmail = typeof payload.email === "string" ? payload.email : null;
 
-  if (!userId || !userEmail) {
+  if (userId && userEmail) {
+    return resolveSharedWorkspaceContext(userId, userEmail);
+  }
+
+  // Only the verified JWT can identify a service. Client headers alone
+  // never grant access to the shared workspace.
+  const commonName =
+    typeof payload.common_name === "string" ? payload.common_name.trim() : "";
+  const allowed = env.ACCESS_ALLOWED_SERVICE_TOKENS?.split(",").some(
+    (id) => id.trim() === commonName,
+  );
+  if (!commonName || !allowed) {
     throw new AppError("UNAUTHENTICATED");
   }
 
-  return resolveSharedWorkspaceContext(userId, userEmail);
+  return resolveSharedWorkspaceContext(
+    `cf-service-token:${commonName}`,
+    `${commonName}@service-token.cloudflareaccess.invalid`,
+  );
 }

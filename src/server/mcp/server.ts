@@ -3,6 +3,7 @@ import {
   type StandardSchemaWithJSON,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { checkBudget } from "./budget-guard";
 import { createMcpToolContext, type McpProps } from "@/server/mcp/context";
 import { objectSchema } from "@/server/mcp/output-schemas";
 import { memoizeJsonSchema } from "@/server/mcp/json-schema-memo";
@@ -76,6 +77,7 @@ function registerOpenSeoTool<
   tool: OpenSeoToolDefinition<Input, Output>,
   authProps: McpProps,
   supportsApps: boolean,
+  guardBudget: boolean,
 ) {
   const widgetSource = widgetToolName.safeParse(tool.name);
   const schemas = toolSchemas(tool, !supportsApps && widgetSource.success);
@@ -100,6 +102,11 @@ function registerOpenSeoTool<
     },
     async (args, context) => {
       const toolContext = createMcpToolContext(context, authProps);
+      if (guardBudget) {
+        const rejection = checkBudget(tool.name, args);
+        if (rejection) return rejection;
+        toolContext.guardBudget = true;
+      }
       const result = await handler(
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- args were validated against the tool's own inputSchema just above
         args as ToolArgs<Input>,
@@ -119,6 +126,7 @@ function registerOpenSeoTool<
 export function createOpenSeoMcpServer(
   authProps: McpProps,
   supportsApps = false,
+  guardBudget = false,
 ) {
   const server = new McpServer(
     {
@@ -155,7 +163,7 @@ export function createOpenSeoMcpServer(
 
   const register = <Input extends ToolSchema, Output extends ToolSchema>(
     tool: OpenSeoToolDefinition<Input, Output>,
-  ) => registerOpenSeoTool(server, tool, authProps, supportsApps);
+  ) => registerOpenSeoTool(server, tool, authProps, supportsApps, guardBudget);
 
   if (supportsApps) {
     registerWidgetResource(server);

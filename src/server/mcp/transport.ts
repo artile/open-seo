@@ -1,3 +1,5 @@
+import { env as workerEnv } from "cloudflare:workers";
+import { shouldGuardBudget } from "./budget-guard";
 import { canWorkInProjects } from "@/lib/org-permissions";
 import { createMcpHandler } from "agents/mcp/server";
 import {
@@ -30,7 +32,7 @@ import { describeError } from "@/server/lib/errors";
 // same CORS surface as the modern handler's.
 const MCP_CORS_HEADERS = {
   "Access-Control-Allow-Headers":
-    "Content-Type, Accept, Authorization, mcp-session-id, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
+    "Content-Type, Accept, Authorization, mcp-session-id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-OpenSEO-Confirm-Budget",
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Expose-Headers": "mcp-session-id",
@@ -228,7 +230,16 @@ export async function handleAuthenticatedOpenSeoMcpRequest(
   });
   const supportsApps = await supportsMcpApps(request);
   return createRequestHandler(
-    () => createOpenSeoMcpServer(requestProps, supportsApps),
+    () =>
+      createOpenSeoMcpServer(
+        requestProps,
+        supportsApps,
+        shouldGuardBudget(
+          workerEnv.OPENSEO_MCP_SOFT_BUDGET_GUARD,
+          false,
+          request.headers,
+        ),
+      ),
     [hostedUrl.hostname, SURFMIND_CHROME_EXTENSION_HOSTNAME],
   )(request, env, ctx);
 }
@@ -258,6 +269,14 @@ export async function handleSelfHostedOpenSeoMcpRequest(
 
   const supportsApps = await supportsMcpApps(request);
   return createRequestHandler(() =>
-    createOpenSeoMcpServer(props, supportsApps),
+    createOpenSeoMcpServer(
+      props,
+      supportsApps,
+      shouldGuardBudget(
+        workerEnv.OPENSEO_MCP_SOFT_BUDGET_GUARD,
+        authMode === "cloudflare_access",
+        request.headers,
+      ),
+    ),
   )(request, env, ctx);
 }

@@ -17,6 +17,7 @@ dist/
 !.env.example
 !.env.preview.example
 !.env.selfhost.example
+!deploy/cosmos/.env.selfhost.cosmos.example
 .vercel
 .output
 .nitro
