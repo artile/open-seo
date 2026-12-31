@@ -44,6 +44,16 @@ write_setting OPENSEO_TELEMETRY_DISABLED 1
 for key in OPENSEO_BUDGET_APPROVAL_SECRET ACCESS_ALLOWED_SERVICE_TOKENS ACCESS_SERVICE_TOKEN_IDS POLICY_AUD OPENSEO_MCP_SOFT_BUDGET_GUARD; do
   if [[ -n ${!key:-} ]]; then write_setting "$key" "${!key}"; fi
 done
+gsc_id=${OPENSEO_GOOGLE_CLIENT_ID:-}
+gsc_secret=${OPENSEO_GOOGLE_CLIENT_SECRET:-}
+gsc_auth=${OPENSEO_BETTER_AUTH_SECRET:-}
+if [[ -n $gsc_id || -n $gsc_secret || -n $gsc_auth ]]; then
+  [[ -n $gsc_id && -n $gsc_secret && -n $gsc_auth ]] || fail 'Partial Google OAuth config: set OPENSEO_GOOGLE_CLIENT_ID, OPENSEO_GOOGLE_CLIENT_SECRET, and OPENSEO_BETTER_AUTH_SECRET together.'
+  (( ${#gsc_auth} >= 32 )) || fail 'OPENSEO_BETTER_AUTH_SECRET must be at least 32 characters.'
+  write_setting GOOGLE_CLIENT_ID "$gsc_id"
+  write_setting GOOGLE_CLIENT_SECRET "$gsc_secret"
+  write_setting BETTER_AUTH_SECRET "$gsc_auth"
+fi
 
 runner=(pnpm)
 if ! command -v pnpm >/dev/null; then runner=(corepack pnpm); fi
