@@ -53,10 +53,14 @@ trim_ws() {
 gsc_id_raw=${OPENSEO_GOOGLE_CLIENT_ID:-}
 gsc_secret_raw=${OPENSEO_GOOGLE_CLIENT_SECRET:-}
 gsc_auth_raw=${OPENSEO_BETTER_AUTH_SECRET:-}
-gsc_id=$(trim_ws "$gsc_id_raw")
-gsc_secret=$(trim_ws "$gsc_secret_raw")
-gsc_auth=$(trim_ws "$gsc_auth_raw")
 if [[ -n $gsc_id_raw || -n $gsc_secret_raw || -n $gsc_auth_raw ]]; then
+  for raw_key in OPENSEO_GOOGLE_CLIENT_ID OPENSEO_GOOGLE_CLIENT_SECRET OPENSEO_BETTER_AUTH_SECRET; do
+    raw_val=${!raw_key:-}
+    [[ $raw_val != *$'\n'* && $raw_val != *$'\r'* ]] || fail "Invalid newline characters in $raw_key."
+  done
+  gsc_id=$(trim_ws "$gsc_id_raw")
+  gsc_secret=$(trim_ws "$gsc_secret_raw")
+  gsc_auth=$(trim_ws "$gsc_auth_raw")
   [[ -n $gsc_id && -n $gsc_secret && -n $gsc_auth ]] || fail 'Partial or blank Google OAuth config: set non-blank OPENSEO_GOOGLE_CLIENT_ID, OPENSEO_GOOGLE_CLIENT_SECRET, and OPENSEO_BETTER_AUTH_SECRET together.'
   (( ${#gsc_auth} >= 32 )) || fail 'OPENSEO_BETTER_AUTH_SECRET must be at least 32 non-whitespace characters.'
   write_setting GOOGLE_CLIENT_ID "$gsc_id"

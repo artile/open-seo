@@ -268,6 +268,24 @@ it.each([
     expectedStatus: 1,
   },
   {
+    name: "trailing LF in client secret rejected",
+    gsc: {
+      OPENSEO_GOOGLE_CLIENT_ID: "client-id",
+      OPENSEO_GOOGLE_CLIENT_SECRET: "secret-val\n",
+      OPENSEO_BETTER_AUTH_SECRET: "a".repeat(32),
+    },
+    expectedStatus: 1,
+  },
+  {
+    name: "leading CR in client id rejected",
+    gsc: {
+      OPENSEO_GOOGLE_CLIENT_ID: "\rclient-id",
+      OPENSEO_GOOGLE_CLIENT_SECRET: "secret-val",
+      OPENSEO_BETTER_AUTH_SECRET: "a".repeat(32),
+    },
+    expectedStatus: 1,
+  },
+  {
     name: "valid padded values trimmed cleanly",
     gsc: {
       OPENSEO_GOOGLE_CLIENT_ID: " client-id ",
