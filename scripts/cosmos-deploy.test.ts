@@ -238,3 +238,83 @@ it("smoke-approval sees the server guard block replay and expiry", async () => {
   vi.unstubAllEnvs();
   log.mockRestore();
 });
+
+it.each([
+  {
+    name: "whitespace-only client id",
+    gsc: {
+      OPENSEO_GOOGLE_CLIENT_ID: "   ",
+      OPENSEO_GOOGLE_CLIENT_SECRET: "secret-val",
+      OPENSEO_BETTER_AUTH_SECRET: "a".repeat(32),
+    },
+    expectedStatus: 1,
+  },
+  {
+    name: "whitespace-only client secret",
+    gsc: {
+      OPENSEO_GOOGLE_CLIENT_ID: "client-id",
+      OPENSEO_GOOGLE_CLIENT_SECRET: " \t ",
+      OPENSEO_BETTER_AUTH_SECRET: "a".repeat(32),
+    },
+    expectedStatus: 1,
+  },
+  {
+    name: "31-char better auth secret padded with spaces",
+    gsc: {
+      OPENSEO_GOOGLE_CLIENT_ID: "client-id",
+      OPENSEO_GOOGLE_CLIENT_SECRET: "secret-val",
+      OPENSEO_BETTER_AUTH_SECRET: ` ${"a".repeat(31)} `,
+    },
+    expectedStatus: 1,
+  },
+  {
+    name: "valid padded values trimmed cleanly",
+    gsc: {
+      OPENSEO_GOOGLE_CLIENT_ID: " client-id ",
+      OPENSEO_GOOGLE_CLIENT_SECRET: " secret-val ",
+      OPENSEO_BETTER_AUTH_SECRET: ` ${"a".repeat(32)} `,
+    },
+    expectedStatus: 0,
+  },
+])(
+  "deploy.sh trims and validates Google OAuth secrets: $name",
+  ({ gsc, expectedStatus }) => {
+    const root = mkdtempSync(join(tmpdir(), "cosmos-deploy-gsc-"));
+    try {
+      writeFileSync(
+        join(root, "pnpm"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+exit 0
+`,
+        { mode: 0o700 },
+      );
+      const result = spawnSync(
+        "bash",
+        ["deploy/cosmos/deploy.sh", "--preflight"],
+        {
+          encoding: "utf8",
+          env: {
+            DATAFORSEO_API_KEY: "",
+            PORT: "",
+            LOOPS_TRANSACTIONAL_VERIFY_EMAIL_ID: "",
+            LOOPS_TRANSACTIONAL_RESET_PASSWORD_ID: "",
+            HOME: root,
+            TMPDIR: root,
+            PATH: `${root}:${process.env.PATH}`,
+            COSMOS_CLOUDFLARE_ACCOUNT_ID: "1494c6f692bcb718f1c942d6801e83fe",
+            COSMOS_CLOUDFLARE_API_TOKEN: "test-secret",
+            TREG_API_KEY: "test-secret",
+            OPTIMUS_DESK_OPERATOR_EMAILS: "example@example.invalid",
+            ...gsc,
+          },
+        },
+      );
+      expect(result.status).toBe(expectedStatus);
+      expect(result.stdout + result.stderr).not.toContain("secret-val");
+      expect(result.stdout + result.stderr).not.toContain("a".repeat(32));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
