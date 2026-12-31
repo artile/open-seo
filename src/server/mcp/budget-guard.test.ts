@@ -5,7 +5,10 @@ import { handleSelfHostedOpenSeoMcpRequest } from "./transport";
 import {
   shouldGuardBudget,
   signBudgetApproval,
+  verifyBudgetApproval,
   checkBudget,
+  researchKeywordsCredits,
+  type BudgetNonceDb,
 } from "./budget-guard";
 
 const mocks = vi.hoisted(() => ({
@@ -275,5 +278,94 @@ describe("MCP soft budget guard", () => {
     expect(shouldGuardBudget(undefined, false)).toBe(false);
     for (const setting of ["1", "true"])
       expect(shouldGuardBudget(setting, false)).toBe(true);
+  });
+
+  it("enforces the 500-credit ($0.50) cap on research_keywords and always gates save_ai_visibility_tracker", () => {
+    const threeSeeds = [{ keyword: "a" }, { keyword: "b" }, { keyword: "c" }];
+    const fourSeeds = [...threeSeeds, { keyword: "d" }];
+    expect(researchKeywordsCredits({ seeds: threeSeeds })).toBe(447);
+    expect(
+      checkBudget("research_keywords", { seeds: threeSeeds }),
+    ).toBeUndefined();
+    expect(researchKeywordsCredits({ seeds: fourSeeds })).toBe(596);
+    expect(
+      checkBudget("research_keywords", { seeds: fourSeeds }),
+    ).toMatchObject({
+      isError: true,
+      structuredContent: { limit: 500, unit: "credits" },
+    });
+    expect(
+      checkBudget("research_keywords", {
+        seeds: [{ keyword: "a" }, { keyword: "b" }],
+        includeClickstreamData: true,
+      }),
+    ).toMatchObject({ isError: true });
+    expect(
+      checkBudget("save_ai_visibility_tracker", { projectId }),
+    ).toMatchObject({ isError: true });
+  });
+
+  it("consumes nonces atomically in shared D1 across isolates", async () => {
+    const rows = new Map<string, number>();
+    const makeDb = (): BudgetNonceDb => ({
+      async exec() {
+        return { count: 1 };
+      },
+      prepare(query: string) {
+        return {
+          bind(...values: unknown[]) {
+            return {
+              async run() {
+                if (query.startsWith("DELETE")) {
+                  const now = Number(values[0]);
+                  for (const [k, exp] of rows) {
+                    if (exp <= now) rows.delete(k);
+                  }
+                  return { meta: { changes: 0 } };
+                }
+                if (query.startsWith("INSERT OR IGNORE")) {
+                  const nonce = String(values[0]);
+                  const exp = Number(values[1]);
+                  if (rows.has(nonce)) return { meta: { changes: 0 } };
+                  rows.set(nonce, exp);
+                  return { meta: { changes: 1 } };
+                }
+                return { meta: { changes: 0 } };
+              },
+            };
+          },
+        };
+      },
+    });
+    const expUnixSec = Math.floor(Date.now() / 1000) + 60;
+    const header = await signBudgetApproval({
+      secret: "shared-secret",
+      userId: "cf-service-token:abc.access",
+      toolName: "run_site_audit",
+      args: { projectId, maxPages: 100 },
+      expUnixSec,
+      nonceHex: "cccccccccccccccccccccccccccccccc",
+    });
+    expect(
+      await verifyBudgetApproval({
+        secret: "shared-secret",
+        header,
+        db: makeDb(),
+        userId: "cf-service-token:abc.access",
+        toolName: "run_site_audit",
+        args: { projectId, maxPages: 100 },
+      }),
+    ).toBe(true);
+    // Second isolate using the same shared D1 table must reject the replayed nonce.
+    expect(
+      await verifyBudgetApproval({
+        secret: "shared-secret",
+        header,
+        db: makeDb(),
+        userId: "cf-service-token:abc.access",
+        toolName: "run_site_audit",
+        args: { projectId, maxPages: 100 },
+      }),
+    ).toBe(false);
   });
 });

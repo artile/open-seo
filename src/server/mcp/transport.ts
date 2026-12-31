@@ -47,6 +47,7 @@ function budgetGuard(request: Request, accessMode: boolean) {
   return {
     secret: workerEnv.OPENSEO_BUDGET_APPROVAL_SECRET,
     header: request.headers.get(BUDGET_APPROVAL_HEADER),
+    db: workerEnv.DB,
   };
 }
 

@@ -30,6 +30,50 @@ fi
 `,
         { mode: 0o700 },
       );
+      writeFileSync(
+        join(root, "curl"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  [[ "$arg" != *test-secret* ]] || exit 2
+done
+cfg=""
+method="GET"
+url=""
+body=""
+want_code=0
+while (( $# > 0 )); do
+  case "$1" in
+    -K) cfg="$2"; shift 2 ;;
+    -X) method="$2"; shift 2 ;;
+    -d) body="$2"; shift 2 ;;
+    -w) want_code=1; shift 2 ;;
+    -o|-H) shift 2 ;;
+    -sS) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[[ -n "$cfg" && $(stat -c %a "$cfg" 2>/dev/null || stat -f %Lp "$cfg") == 600 ]]
+if [[ "$url" == */subdomain && "$method" == "POST" ]]; then
+  [[ "$body" == '{"enabled":false,"previews_enabled":false}' ]]
+  printf '%s\n' "$url" >>"$(dirname "$0")/hardened"
+  (( want_code )) && printf '200'
+elif [[ "$url" == */subdomain ]]; then
+  printf '{"success":true,"result":{"enabled":false,"previews_enabled":false}}'
+elif [[ "$url" == */access/apps\\?per_page=100 ]]; then
+  printf '{"success":true,"result":[{"id":"app-1","domain":"seo.warmdevs.com"}]}'
+elif [[ "$url" == */access/apps/app-1 && "$method" == "PUT" ]]; then
+  [[ "$body" == *'"service_auth_401_redirect":true'* ]]
+  touch "$(dirname "$0")/access401"
+  (( want_code )) && printf '200'
+elif [[ "$url" == */access/apps/app-1 ]]; then
+  printf '{"success":true,"result":{"id":"app-1","name":"open-seo selfhost","domain":"seo.warmdevs.com","type":"self_hosted"}}'
+else
+  exit 3
+fi
+`,
+        { mode: 0o700 },
+      );
       if (mode === "--fail") writeFileSync(join(root, "fail"), "");
       const result = spawnSync(
         "bash",
@@ -58,6 +102,8 @@ fi
       expect(result.stdout + result.stderr).not.toContain("test-secret");
       const files = readdirSync(root);
       expect(files.includes("invoked")).toBe(mode !== "--preflight");
+      expect(files.includes("hardened")).toBe(mode === "--deploy");
+      expect(files.includes("access401")).toBe(mode === "--deploy");
       expect(
         files.filter((file) => file.startsWith("openseo-selfhost.")),
       ).toEqual([]);

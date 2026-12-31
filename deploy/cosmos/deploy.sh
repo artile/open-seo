@@ -80,4 +80,60 @@ fi
 
 run_step 'Deploy to cosmos' alchemy deploy deploy/alchemy/alchemy.run.ts \
   --env-file "$env_file" --stage selfhost --profile cosmos-open-seo --yes
-printf '%s\n' 'Deployment completed.'
+
+# Explicitly disable both workers.dev and Version Preview URLs on both workers
+# (Alchemy beta.61 omits previews_enabled when setting enabled=false) and verify.
+# Keep the Cloudflare API token out of curl argv via a 0600 config file inside $scratch.
+cf_curl_cfg="$scratch/cf.curl"
+: >"$cf_curl_cfg"
+chmod 600 "$cf_curl_cfg"
+printf 'header = "Authorization: Bearer %s"\n' "$COSMOS_CLOUDFLARE_API_TOKEN" >"$cf_curl_cfg"
+
+printf '%s\n' 'Hardening workers.dev and preview routes…'
+for script_name in open-seo-selfhost open-seo-selfhost-audit; do
+  cf_status=$(curl -sS -K "$cf_curl_cfg" -o /dev/null -w '%{http_code}' \
+    -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"enabled":false,"previews_enabled":false}' \
+    "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${script_name}/subdomain")
+  [[ $cf_status == 200 ]] || fail "Failed to disable workers.dev/previews for ${script_name} (HTTP ${cf_status})."
+  cf_check=$(curl -sS -K "$cf_curl_cfg" \
+    "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${script_name}/subdomain")
+  node -e '
+    const d = JSON.parse(process.argv[1]);
+    if (!d?.success || d?.result?.enabled !== false || d?.result?.previews_enabled !== false) {
+      process.exit(1);
+    }
+  ' "$cf_check" || fail "Verification failed: workers.dev or previews_enabled still active on ${script_name}."
+done
+
+# Ensure Cloudflare Access returns HTTP 401 (not 302 login redirect) for unauthenticated API/MCP callers.
+printf '%s\n' 'Configuring Access service_auth_401_redirect…'
+cf_apps=$(curl -sS -K "$cf_curl_cfg" \
+  "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps?per_page=100")
+app_id=$(node -e '
+  const d = JSON.parse(process.argv[1]);
+  const app = (d?.result ?? []).find(a =>
+    a?.domain === "seo.warmdevs.com" ||
+    (Array.isArray(a?.destinations) && a.destinations.some(x => x?.uri === "seo.warmdevs.com"))
+  );
+  if (app?.id) process.stdout.write(app.id);
+' "$cf_apps")
+if [[ -n $app_id ]]; then
+  app_json=$(curl -sS -K "$cf_curl_cfg" \
+    "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
+  put_payload=$(node -e '
+    const d = JSON.parse(process.argv[1]);
+    const r = d?.result ?? {};
+    const body = { ...r, service_auth_401_redirect: true };
+    delete body.id; delete body.uid; delete body.aud; delete body.created_at; delete body.updated_at;
+    process.stdout.write(JSON.stringify(body));
+  ' "$app_json")
+  put_code=$(curl -sS -K "$cf_curl_cfg" -o /dev/null -w '%{http_code}' \
+    -X PUT \
+    -H 'Content-Type: application/json' \
+    -d "$put_payload" \
+    "https://api.cloudflare.com/client/v4/accounts/${COSMOS_CLOUDFLARE_ACCOUNT_ID}/access/apps/${app_id}")
+  [[ $put_code == 200 ]] || fail "Failed to enable service_auth_401_redirect on Access app (HTTP ${put_code})."
+fi
+printf '%s\n' 'Deployment and edge hardening completed.'

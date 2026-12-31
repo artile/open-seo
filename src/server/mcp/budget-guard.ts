@@ -36,7 +36,49 @@ export function canonicalJson(value: unknown): string {
 }
 
 type Call = { userId: string; toolName: string; args: unknown };
-export type BudgetGuard = { header: string | null; secret: string | undefined };
+export type BudgetNonceDb = {
+  prepare: (query: string) => {
+    bind: (...values: unknown[]) => {
+      run: () => Promise<{ meta?: { changes?: number } }>;
+    };
+  };
+  exec?: (query: string) => Promise<unknown>;
+};
+export type BudgetGuard = {
+  header: string | null;
+  secret: string | undefined;
+  db?: BudgetNonceDb;
+};
+const initializedNonceDbs = new WeakSet();
+
+async function consumeNonceInDb(
+  db: BudgetNonceDb,
+  nonce: string,
+  exp: number,
+  now: number,
+): Promise<boolean> {
+  if (!initializedNonceDbs.has(db)) {
+    const ddl =
+      "CREATE TABLE IF NOT EXISTS mcp_budget_approval_nonces (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)";
+    if (db.exec) {
+      await db.exec(ddl);
+    } else {
+      await db.prepare(ddl).bind().run();
+    }
+    initializedNonceDbs.add(db);
+  }
+  await db
+    .prepare("DELETE FROM mcp_budget_approval_nonces WHERE expires_at <= ?")
+    .bind(now)
+    .run();
+  const inserted = await db
+    .prepare(
+      "INSERT OR IGNORE INTO mcp_budget_approval_nonces (nonce, expires_at) VALUES (?, ?)",
+    )
+    .bind(nonce, exp)
+    .run();
+  return (inserted.meta?.changes ?? 0) === 1;
+}
 
 async function payload(call: Call, expUnixSec: number, nonceHex: string) {
   const digest = await sha256Hex(canonicalJson(call.args ?? {}));
@@ -81,10 +123,10 @@ export async function signBudgetApproval(
   return `v1.${expUnixSec}.${nonceHex}.${hex}`;
 }
 
-// Replay protection is local to a Worker isolate. The treg team's prepaid
-// balance bounds cumulative provider spend across isolates and requests.
+// Uses D1 (`db`) for globally atomic single-use nonces across Worker isolates
+// whenever D1 is bound; falls back to an isolate-local Map only in unit tests.
 export async function verifyBudgetApproval(input: Call & BudgetGuard) {
-  const { secret, header } = input;
+  const { secret, header, db } = input;
   if (!secret?.trim() || !header) return false;
   const match = headerPattern.exec(header);
   if (!match) return false;
@@ -106,18 +148,21 @@ export async function verifyBudgetApproval(input: Call & BudgetGuard) {
   } catch {
     return false;
   }
+  const checkedAt = Math.floor(Date.now() / 1000);
+  if (exp <= checkedAt) return false;
+  if (db) {
+    try {
+      return await consumeNonceInDb(db, nonce, exp, checkedAt);
+    } catch {
+      return false;
+    }
+  }
   // No await between replay check and insertion, even for concurrent calls.
   // Refuse new approvals at capacity instead of evicting a live nonce.
-  const checkedAt = Math.floor(Date.now() / 1000);
   for (const [key, deadline] of usedNonces) {
     if (deadline <= checkedAt) usedNonces.delete(key);
   }
-  if (
-    exp <= checkedAt ||
-    usedNonces.has(nonce) ||
-    usedNonces.size >= nonceLimit
-  )
-    return false;
+  if (usedNonces.has(nonce) || usedNonces.size >= nonceLimit) return false;
   usedNonces.set(nonce, exp);
   return true;
 }
@@ -183,9 +228,32 @@ function startsPaidSchedule(tool: string, args: Record<string, unknown>) {
   }
 }
 
+/** Highest published credit estimate for research_keywords (mirrors Executor guard). */
+export function researchKeywordsCredits(args: Record<string, unknown>): number {
+  if (!Array.isArray(args.seeds)) return Number.NaN;
+  const base =
+    args.resultLimit === undefined || args.resultLimit === 150 ? 54 : 110;
+  const perSeed = (base + 95) * (args.includeClickstreamData === true ? 2 : 1);
+  return args.seeds.reduce<number>((sum, seed) => {
+    const hasLocation = isRecord(seed) && seed.locationName !== undefined;
+    return sum + perSeed + (hasLocation ? 116 : 0);
+  }, 0);
+}
+
 // Evaluate the validated arguments before any project, provider or workflow call.
 export function checkBudget(tool: string, input: unknown) {
   const args = isRecord(input) ? input : {};
+  if (tool === "research_keywords") {
+    const estimatedCredits = researchKeywordsCredits(args);
+    if (!(estimatedCredits <= 500))
+      return blocked(
+        tool,
+        `Estimated worst-case cost (${Number.isFinite(estimatedCredits) ? estimatedCredits : "unknown"} credits) exceeds 500 credits ($0.50).`,
+        Number.isFinite(estimatedCredits)
+          ? { count: estimatedCredits, unit: "credits", limit: 500 }
+          : undefined,
+      );
+  }
   for (const key of [
     "keywords",
     "seeds",
@@ -242,25 +310,11 @@ export function checkBudget(tool: string, input: unknown) {
   if (
     tool === "save_ai_visibility_tracker" ||
     tool === "create_ai_visibility_tracker"
-  ) {
-    if (
-      [
-        "prompts",
-        "archivePromptIds",
-        "engines",
-        "schedule",
-        "scheduleInterval",
-        "scheduleTime",
-        "enabled",
-        "locationCode",
-        "languageCode",
-      ].some((key) => args[key] !== undefined)
-    )
-      return blocked(
-        tool,
-        "Tracker changes can increase the cost of recurring checks.",
-      );
-  }
+  )
+    return blocked(
+      tool,
+      "Creating or updating an AI visibility tracker can start or increase recurring scheduled checks.",
+    );
   if (startsPaidSchedule(tool, args))
     return blocked(tool, "Paid schedules can incur charges on every check.");
 }
