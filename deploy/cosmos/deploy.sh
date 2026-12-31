@@ -22,7 +22,8 @@ team=${CF_ACCESS_TEAM_DOMAIN:-tao-zero-trust.cloudflareaccess.com}
 
 # Give Alchemy only the selected settings. Keep credentials out of argv,
 # Vite's .env files, and the environment inherited by build tools.
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/openseo-selfhost.XXXXXXXX")
+tmp_root=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
+scratch=$(mktemp -d "$tmp_root/openseo-selfhost.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 env_file="$scratch/selfhost.env"
@@ -40,7 +41,7 @@ write_setting CUSTOM_DOMAIN seo.warmdevs.com
 write_setting TEAM_DOMAIN "https://$team"
 write_setting ACCESS_ALLOWED_EMAILS "$OPTIMUS_DESK_OPERATOR_EMAILS"
 write_setting OPENSEO_TELEMETRY_DISABLED 1
-for key in ACCESS_ALLOWED_SERVICE_TOKENS ACCESS_SERVICE_TOKEN_IDS POLICY_AUD OPENSEO_MCP_SOFT_BUDGET_GUARD; do
+for key in OPENSEO_BUDGET_APPROVAL_SECRET ACCESS_ALLOWED_SERVICE_TOKENS ACCESS_SERVICE_TOKEN_IDS POLICY_AUD OPENSEO_MCP_SOFT_BUDGET_GUARD; do
   if [[ -n ${!key:-} ]]; then write_setting "$key" "${!key}"; fi
 done
 
@@ -53,7 +54,17 @@ run_step() {
   # Provider errors can contain request data. Emit only fixed status messages.
   # Isolate Alchemy from stored profiles that could select another account.
   local home=$HOME
-  if [[ $1 == alchemy ]]; then home=$scratch; fi
+  if [[ $1 == alchemy ]]; then
+    home=$scratch
+    # Alchemy derives .alchemy/log/out from process.cwd(), independently of
+    # HOME. Give it a private cwd and discard the file logger as well.
+    for path in package.json node_modules deploy src dist drizzle wrangler.jsonc; do
+      ln -s "$PWD/$path" "$scratch/$path"
+    done
+    cd -- "$scratch"
+    mkdir -p .alchemy/log
+    ln -s /dev/null .alchemy/log/out
+  fi
   env -i PATH="$PATH" HOME="$home" CI=true AUTH_MODE=cloudflare_access \
     COREPACK_HOME="${COREPACK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/node/corepack}" \
     OPENSEO_TELEMETRY_DISABLED=1 ALCHEMY_TELEMETRY_DISABLED=1 WRANGLER_SEND_METRICS=false \

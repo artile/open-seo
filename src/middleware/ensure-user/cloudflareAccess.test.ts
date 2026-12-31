@@ -98,6 +98,13 @@ describe("Cloudflare Access identity", () => {
       await expect(
         authenticate({ common_name: "bot.access" }, "another-app"),
       ).rejects.toThrow(/audience mismatch/);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Cloudflare Access token verification failed",
+        {
+          name: "JWTClaimValidationFailed",
+          code: "ERR_JWT_CLAIM_VALIDATION_FAILED",
+        },
+      );
       expect(resolveSharedWorkspaceContext).not.toHaveBeenCalled();
     } finally {
       error.mockRestore();

@@ -1,5 +1,5 @@
 import { env as workerEnv } from "cloudflare:workers";
-import { shouldGuardBudget } from "./budget-guard";
+import { BUDGET_APPROVAL_HEADER, shouldGuardBudget } from "./budget-guard";
 import { canWorkInProjects } from "@/lib/org-permissions";
 import { createMcpHandler } from "agents/mcp/server";
 import {
@@ -31,8 +31,7 @@ import { describeError } from "@/server/lib/errors";
 // Mirrors the agents SDK's DEFAULT_CORS_OPTIONS so legacy responses carry the
 // same CORS surface as the modern handler's.
 const MCP_CORS_HEADERS = {
-  "Access-Control-Allow-Headers":
-    "Content-Type, Accept, Authorization, mcp-session-id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, X-OpenSEO-Confirm-Budget",
+  "Access-Control-Allow-Headers": `Content-Type, Accept, Authorization, mcp-session-id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, ${BUDGET_APPROVAL_HEADER}`,
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Expose-Headers": "mcp-session-id",
@@ -41,6 +40,15 @@ const MCP_CORS_HEADERS = {
 
 const SURFMIND_CHROME_EXTENSION_HOSTNAME = "pghallcbnfabbgfijhbcldaapmgidnaa";
 const SURFMIND_CHROME_EXTENSION_ORIGIN = `chrome-extension://${SURFMIND_CHROME_EXTENSION_HOSTNAME}`;
+
+function budgetGuard(request: Request, accessMode: boolean) {
+  if (!shouldGuardBudget(workerEnv.OPENSEO_MCP_SOFT_BUDGET_GUARD, accessMode))
+    return;
+  return {
+    secret: workerEnv.OPENSEO_BUDGET_APPROVAL_SECRET,
+    header: request.headers.get(BUDGET_APPROVAL_HEADER),
+  };
+}
 
 function withMcpCors(response: Response) {
   const headers = new Headers(response.headers);
@@ -234,11 +242,7 @@ export async function handleAuthenticatedOpenSeoMcpRequest(
       createOpenSeoMcpServer(
         requestProps,
         supportsApps,
-        shouldGuardBudget(
-          workerEnv.OPENSEO_MCP_SOFT_BUDGET_GUARD,
-          false,
-          request.headers,
-        ),
+        budgetGuard(request, false),
       ),
     [hostedUrl.hostname, SURFMIND_CHROME_EXTENSION_HOSTNAME],
   )(request, env, ctx);
@@ -272,11 +276,7 @@ export async function handleSelfHostedOpenSeoMcpRequest(
     createOpenSeoMcpServer(
       props,
       supportsApps,
-      shouldGuardBudget(
-        workerEnv.OPENSEO_MCP_SOFT_BUDGET_GUARD,
-        authMode === "cloudflare_access",
-        request.headers,
-      ),
+      budgetGuard(request, authMode === "cloudflare_access"),
     ),
   )(request, env, ctx);
 }

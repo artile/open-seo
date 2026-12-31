@@ -2,15 +2,19 @@ import type * as DataForSeo from "@/server/lib/dataforseo";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { handleSelfHostedOpenSeoMcpRequest } from "./transport";
-import { shouldGuardBudget } from "./budget-guard";
+import {
+  shouldGuardBudget,
+  signBudgetApproval,
+  checkBudget,
+} from "./budget-guard";
 
 const mocks = vi.hoisted(() => ({
-  env: { OPENSEO_MCP_SOFT_BUDGET_GUARD: undefined as string | undefined },
+  env: {
+    OPENSEO_BUDGET_APPROVAL_SECRET: "test-only",
+    OPENSEO_MCP_SOFT_BUDGET_GUARD: undefined as string | undefined,
+  },
   getProject: vi.fn(),
   fetchMetrics: vi.fn(),
-  estimateCost: vi.fn(),
-  runCheck: vi.fn(),
-  setSchedule: vi.fn(),
 }));
 vi.mock("cloudflare:workers", () => ({
   env: mocks.env,
@@ -34,13 +38,6 @@ vi.mock("@/server/lib/dataforseo", async (importOriginal) => ({
   createDataforseoClient: () => ({}),
   fetchKeywordMetricsForList: mocks.fetchMetrics,
 }));
-vi.mock("@/server/features/ai-visibility/services/AiVisibilityService", () => ({
-  AiVisibilityService: {
-    estimateCost: mocks.estimateCost,
-    runCheck: mocks.runCheck,
-    setSchedule: mocks.setSchedule,
-  },
-}));
 vi.mock("@/server/lib/self-host-telemetry", () => ({
   incrementSelfHostMcpToolCallCount: vi.fn(),
 }));
@@ -52,14 +49,14 @@ const keywords = (count: number) =>
 async function call(
   name: string,
   args: Record<string, unknown>,
-  confirmation?: string,
+  approval?: string,
 ) {
   const request = new Request("https://open-seo.test/mcp", {
     method: "POST",
     headers: {
       Accept: "application/json, text/event-stream",
       "Content-Type": "application/json",
-      ...(confirmation ? { "X-OpenSEO-Confirm-Budget": confirmation } : {}),
+      ...(approval ? { "X-OpenSEO-Budget-Approval": approval } : {}),
     },
     body: JSON.stringify({
       jsonrpc: "2.0",
@@ -87,7 +84,6 @@ describe("MCP soft budget guard", () => {
       languageCode: "en",
     });
     mocks.fetchMetrics.mockResolvedValue([]);
-    mocks.estimateCost.mockResolvedValue({ promptCount: 11 });
   });
 
   it.each([1, 25])("passes %i keywords to the provider", async (count) => {
@@ -135,7 +131,7 @@ describe("MCP soft budget guard", () => {
       );
       expect(result.content[0]).toHaveProperty(
         "text",
-        expect.stringContaining("X-OpenSEO-Confirm-Budget: true"),
+        expect.stringContaining("X-OpenSEO-Budget-Approval"),
       );
       expect(mocks.getProject).not.toHaveBeenCalled();
       expect(mocks.fetchMetrics).not.toHaveBeenCalled();
@@ -143,49 +139,131 @@ describe("MCP soft budget guard", () => {
   );
 
   it.each([
-    ["run_ai_visibility_check", { maxCostUsd: 1 }],
+    ["run_ai_visibility_check", { maxCostUsd: 0.1 }],
     ["set_ai_visibility_schedule", { enabled: true }],
-  ] as const)(
-    "checks all saved prompts for %s after authorization",
-    async (tool, args) => {
-      expect(await call(tool, args)).toMatchObject({
-        isError: true,
-        structuredContent: { count: 11, limit: 10 },
-      });
-      expect(mocks.getProject).toHaveBeenCalledBefore(mocks.estimateCost);
-      expect(mocks.runCheck).not.toHaveBeenCalled();
-      expect(mocks.setSchedule).not.toHaveBeenCalled();
-    },
-  );
-
-  it("counts the prompts seeded by a website setup", async () => {
-    expect(
-      await call("save_project_website_setup", {
+    ["save_ai_visibility_tracker", { engines: ["chatgpt"] }],
+    ["save_ai_visibility_tracker", { prompts: [{ text: "query" }] }],
+    ["save_keywords", { keywords: keywords(26) }],
+    [
+      "add_rank_tracking_keywords",
+      { trackerId: projectId, keywords: ["query"] },
+    ],
+    ["research_ai_visibility_prompts", { keyword: "query" }],
+    ["complete_ai_research_setup", {}],
+    ["research_project_website", { website: "https://example.com" }],
+    ["run_rank_tracker", { trackerId: projectId, maxCostCredits: 10 }],
+    [
+      "set_rank_tracker_schedule",
+      { trackerId: projectId, scheduleInterval: "weekly" },
+    ],
+    ["create_rank_tracker", { scheduleInterval: "daily" }],
+    [
+      "save_project_website_setup",
+      {
         name: "Example",
         domain: "example.com",
         overview: "Website",
         competitors: [],
-        suggestedTopics: keywords(3).map((name) => ({
-          name,
-          prompts: keywords(5).map((keyword) => `${name} ${keyword}`),
-        })),
-      }),
-    ).toMatchObject({
-      isError: true,
-      structuredContent: { count: 15, limit: 10 },
-    });
-    expect(mocks.getProject).not.toHaveBeenCalled();
-  });
+        suggestedTopics: [{ name: "Example", prompts: keywords(5) }],
+      },
+    ],
+  ] as const)(
+    "blocks uncapped, bulk or scheduled %s before work",
+    async (tool, args) => {
+      expect(await call(tool, args)).toMatchObject({
+        isError: true,
+        structuredContent: { code: "BUDGET_CONFIRMATION_REQUIRED", tool },
+      });
+      expect(mocks.getProject).not.toHaveBeenCalled();
+    },
+  );
 
-  it("confirms one HTTP request only", async () => {
-    const args = { keywords: keywords(26) };
+  it("passes a signed call once, binding the original arguments", async () => {
+    const args = { keywords: keywords(26), locationCode: 2840 };
+    const header = await signBudgetApproval({
+      secret: mocks.env.OPENSEO_BUDGET_APPROVAL_SECRET,
+      userId: "user",
+      toolName: "get_keyword_metrics",
+      args: { ...args, projectId },
+      expUnixSec: Math.floor(Date.now() / 1000) + 60,
+      nonceHex: "aaaaaaaaaaaaaaaa",
+    });
     expect(await call("get_keyword_metrics", args, "true")).toMatchObject({
+      isError: true,
+    });
+    expect(
+      await call(
+        "get_keyword_metrics",
+        { ...args, locationCode: 2826 },
+        header,
+      ),
+    ).toMatchObject({ isError: true });
+    expect(await call("get_keyword_metrics", args, header)).toMatchObject({
       structuredContent: { keywords: [] },
     });
-    expect(await call("get_keyword_metrics", args)).toMatchObject({
+    expect(await call("get_keyword_metrics", args, header)).toMatchObject({
       isError: true,
     });
     expect(mocks.fetchMetrics).toHaveBeenCalledOnce();
+  });
+
+  it("binds the header to arguments before Zod strips unknown keys", async () => {
+    const args = { keywords: keywords(26), sortBy: undefined };
+    const header = await signBudgetApproval({
+      secret: mocks.env.OPENSEO_BUDGET_APPROVAL_SECRET,
+      userId: "user",
+      toolName: "get_keyword_metrics",
+      args: { ...args, projectId, extra: "signed" },
+      expUnixSec: Math.floor(Date.now() / 1000) + 60,
+      nonceHex: "bbbbbbbbbbbbbbbb",
+    });
+    expect(await call("get_keyword_metrics", args, header)).toMatchObject({
+      isError: true,
+    });
+    expect(
+      await call("get_keyword_metrics", { ...args, extra: "signed" }, header),
+    ).toMatchObject({ structuredContent: { keywords: [] } });
+  });
+
+  it.each([
+    ["maxCostUsd", 0.5],
+    ["maxBaselineCostUsd", 0.5],
+    ["maxCostCredits", 500],
+    ["maxEstimatedScheduledCheckCredits", 500],
+  ] as const)("checks the %s cap independently of tool name", (key, limit) => {
+    expect(checkBudget("example", { [key]: limit })).toBeUndefined();
+    expect(checkBudget("example", { [key]: limit + 0.01 })).toMatchObject({
+      isError: true,
+      structuredContent: { limit },
+    });
+  });
+
+  it("checks keyword and prompt arrays and permits stopping schedules", () => {
+    expect(
+      checkBudget("research_keywords", { seeds: keywords(26) }),
+    ).toBeDefined();
+    expect(
+      checkBudget("create_rank_tracker", { keywords: keywords(26) }),
+    ).toBeDefined();
+    expect(
+      checkBudget("create_ai_visibility_tracker", { prompts: keywords(11) }),
+    ).toBeDefined();
+    expect(
+      checkBudget("set_site_audit_schedule", { scheduleInterval: "weekly" }),
+    ).toBeDefined();
+    expect(
+      checkBudget("set_rank_tracker_schedule", { scheduleInterval: "manual" }),
+    ).toBeUndefined();
+    expect(
+      checkBudget("set_ai_visibility_schedule", { enabled: false }),
+    ).toBeUndefined();
+    expect(
+      checkBudget("run_ai_visibility_check", {
+        maxCostUsd: 0.5,
+        promptIds: keywords(10),
+      }),
+    ).toBeUndefined();
+    expect(checkBudget("run_site_audit", { maxPages: 50 })).toBeUndefined();
   });
   it("allows an explicit operator override", async () => {
     mocks.env.OPENSEO_MCP_SOFT_BUDGET_GUARD = "off";
@@ -194,8 +272,8 @@ describe("MCP soft budget guard", () => {
     ).toMatchObject({ structuredContent: { keywords: [] } });
   });
   it("requires opt-in outside Access mode", () => {
-    expect(shouldGuardBudget(undefined, false, new Headers())).toBe(false);
+    expect(shouldGuardBudget(undefined, false)).toBe(false);
     for (const setting of ["1", "true"])
-      expect(shouldGuardBudget(setting, false, new Headers())).toBe(true);
+      expect(shouldGuardBudget(setting, false)).toBe(true);
   });
 });

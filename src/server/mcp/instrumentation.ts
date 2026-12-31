@@ -139,6 +139,7 @@ export function instrumentMcpToolInput(
   toolName: string,
   schema: StandardSchemaWithJSON,
   authProps: McpProps,
+  originalArgs?: WeakMap<object, unknown>,
 ): StandardSchemaWithJSON {
   const standard = schema["~standard"];
   return {
@@ -158,6 +159,9 @@ export function instrumentMcpToolInput(
             errorCode: "INPUT_VALIDATION",
             invalidFields,
           });
+        } else if (originalArgs && isRecord(result.value)) {
+          // Sign the request as sent, before Zod defaults and trimming.
+          originalArgs.set(result.value, value);
         }
         return result;
       },

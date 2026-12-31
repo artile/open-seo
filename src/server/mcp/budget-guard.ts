@@ -1,32 +1,136 @@
-import type { AiVisibilityService } from "@/server/features/ai-visibility/services/AiVisibilityService";
-import type { ToolContext } from "./context";
-import { SEEDED_TRACKING_TOPICS } from "@/shared/ai-prompt-suggestions";
+import { sort } from "remeda";
+import { sha256Hex } from "@/server/lib/audit/ids";
 import { DEFAULT_AUDIT_PAGES } from "@/shared/audit-limits";
 import { mcpResponse } from "./formatters";
 
-const CONFIRM_HEADER = "X-OpenSEO-Confirm-Budget";
+export const BUDGET_APPROVAL_HEADER = "X-OpenSEO-Budget-Approval";
+const encoder = new TextEncoder();
+const ttl = 300;
+const nonceLimit = 4096;
+const usedNonces = new Map<string, number>();
+const headerPattern =
+  /^v1\.([1-9][0-9]{0,15})\.([0-9a-f]{16,64})\.([0-9a-f]{64})$/;
 
 export function shouldGuardBudget(
   setting: string | undefined,
   accessMode: boolean,
-  headers: Headers,
 ) {
   const value = setting?.trim().toLowerCase();
-  if (headers.get(CONFIRM_HEADER) === "true") return false;
   if (value === "true" || value === "1") return true;
   return accessMode && value !== "off" && value !== "false" && value !== "0";
 }
 
-function checkVolume(
-  tool: string,
-  count: number,
-  unit: string,
-  limit: number,
-  risk: string,
+// Emit keys directly. Rebuilding an object would reorder integer-like keys.
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item: unknown) => canonicalJson(item ?? null)).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries: [string, unknown][] = Object.entries(value);
+    const fields = sort(entries, ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .filter(([, item]) => item !== undefined)
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`);
+    return `{${fields.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+type Call = { userId: string; toolName: string; args: unknown };
+export type BudgetGuard = { header: string | null; secret: string | undefined };
+
+async function payload(call: Call, expUnixSec: number, nonceHex: string) {
+  const digest = await sha256Hex(canonicalJson(call.args ?? {}));
+  return encoder.encode(
+    `v1|${call.userId}|${call.toolName}|${digest}|${expUnixSec}|${nonceHex}`,
+  );
+}
+
+function importKey(secret: string, usage: "sign" | "verify") {
+  return crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    [usage],
+  );
+}
+
+// For trusted signers only. No MCP tool issues approvals.
+export async function signBudgetApproval(
+  input: Call & {
+    secret: string;
+    expUnixSec: number;
+    nonceHex: string;
+  },
 ) {
-  if (count <= limit) return;
-  const message = `${tool} requested ${count} ${unit}, above the soft limit of ${limit}. ${risk}`;
-  const recovery = `Reduce the batch or get the user's approval and retry this request with the HTTP header ${CONFIRM_HEADER}: true.`;
+  const { secret, expUnixSec, nonceHex } = input;
+  if (
+    !secret.trim() ||
+    !Number.isSafeInteger(expUnixSec) ||
+    !/^[0-9a-f]{16,64}$/.test(nonceHex)
+  )
+    throw new Error("Invalid budget approval parameters.");
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    await importKey(secret, "sign"),
+    await payload(input, expUnixSec, nonceHex),
+  );
+  const hex = Array.from(new Uint8Array(signature), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  return `v1.${expUnixSec}.${nonceHex}.${hex}`;
+}
+
+// Replay protection is local to a Worker isolate. The treg team's prepaid
+// balance bounds cumulative provider spend across isolates and requests.
+export async function verifyBudgetApproval(input: Call & BudgetGuard) {
+  const { secret, header } = input;
+  if (!secret?.trim() || !header) return false;
+  const match = headerPattern.exec(header);
+  if (!match) return false;
+  const [, expiry, nonce, hex] = match;
+  const exp = Number(expiry);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(exp) || exp <= now || exp > now + ttl) return false;
+  try {
+    const signature = Uint8Array.from({ length: 32 }, (_, i) =>
+      Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16),
+    );
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      await importKey(secret, "verify"),
+      signature,
+      await payload(input, exp, nonce),
+    );
+    if (!valid) return false;
+  } catch {
+    return false;
+  }
+  // No await between replay check and insertion, even for concurrent calls.
+  // Refuse new approvals at capacity instead of evicting a live nonce.
+  const checkedAt = Math.floor(Date.now() / 1000);
+  for (const [key, deadline] of usedNonces) {
+    if (deadline <= checkedAt) usedNonces.delete(key);
+  }
+  if (
+    exp <= checkedAt ||
+    usedNonces.has(nonce) ||
+    usedNonces.size >= nonceLimit
+  )
+    return false;
+  usedNonces.set(nonce, exp);
+  return true;
+}
+
+function blocked(
+  tool: string,
+  risk: string,
+  volume?: { count: number; unit: string; limit: number },
+) {
+  const message = volume
+    ? `${tool} requested ${volume.count} ${volume.unit}, above the soft limit of ${volume.limit}. ${risk}`
+    : `${tool} requires approval. ${risk}`;
+  const recovery = `Reduce the scope or request a signed ${BUDGET_APPROVAL_HEADER} header for this exact call from the operator. Retry within five minutes.`;
   return {
     ...mcpResponse({
       text: `${message} ${recovery}`,
@@ -34,9 +138,7 @@ function checkVolume(
         status: "error",
         code: "BUDGET_CONFIRMATION_REQUIRED",
         tool,
-        count,
-        unit,
-        limit,
+        ...volume,
         message,
         recovery,
       },
@@ -45,78 +147,120 @@ function checkVolume(
   };
 }
 
-function checkPromptBudget(tool: string, count: number) {
-  return checkVolume(
-    tool,
-    count,
-    "prompts",
-    10,
-    "Each active prompt can incur a charge per engine on every check. Use estimate_ai_visibility_cost to price the batch.",
-  );
+const fullSpendTools = new Set([
+  "research_ai_visibility_prompts",
+  "complete_ai_research_setup",
+  "research_project_website",
+  "run_rank_tracker",
+  "add_rank_tracking_keywords",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }
 
-// A check without a subset, or enabling a schedule, runs the entire
-// tracker. Only read its size after project authorization. Pausing is free.
-export async function checkAiBudget(
-  context: Pick<ToolContext, "guardBudget">,
-  tool: string,
-  args: { projectId: string },
-  service: Pick<typeof AiVisibilityService, "estimateCost">,
-) {
-  if (!context.guardBudget) return;
-  const fullRun =
-    tool === "run_ai_visibility_check" &&
-    !("promptIds" in args && args.promptIds);
-  const scheduling =
-    tool === "set_ai_visibility_schedule" && "enabled" in args && args.enabled;
-  if (!fullRun && !scheduling) return;
-  const quote = await service.estimateCost({ projectId: args.projectId });
-  return checkPromptBudget(tool, quote.promptCount);
-}
-
-// The SDK has validated the tool's specific schema. Free saves, estimates,
-// and read-only reports do not need approval.
-export function checkBudget(tool: string, args: unknown) {
-  if (!args || typeof args !== "object") return;
+function startsPaidSchedule(tool: string, args: Record<string, unknown>) {
   switch (tool) {
-    case "get_keyword_metrics":
-    case "find_serp_competitors":
-    case "add_rank_tracking_keywords":
-      if ("keywords" in args && Array.isArray(args.keywords))
-        return checkVolume(
-          tool,
-          args.keywords.length,
-          "keywords",
-          25,
-          "Bulk lookups can incur provider charges. Tracked keywords may also cost credits on each scheduled check.",
-        );
-      break;
-    case "run_site_audit":
-      return checkVolume(
-        tool,
-        "maxPages" in args && typeof args.maxPages === "number"
-          ? args.maxPages
-          : DEFAULT_AUDIT_PAGES,
-        "pages",
-        50,
-        "Crawling and rendering more pages can increase compute and browser charges.",
+    case "set_ai_visibility_schedule":
+      return args.enabled === true;
+    case "set_rank_tracker_schedule":
+    case "set_site_audit_schedule":
+      return args.scheduleInterval !== "manual" && args.enabled !== false;
+    case "create_rank_tracker":
+      return (
+        args.scheduleInterval !== undefined &&
+        args.scheduleInterval !== "manual"
       );
     case "save_project_website_setup":
-      if ("suggestedTopics" in args && Array.isArray(args.suggestedTopics)) {
-        // Saving a new setup starts weekly checks of the first three topics.
-        const prompts = args.suggestedTopics
-          .slice(0, SEEDED_TRACKING_TOPICS)
-          .flatMap((topic: { prompts: string[] }) => topic.prompts);
-        return checkPromptBudget(tool, prompts.length);
-      }
-      break;
-    case "save_ai_visibility_tracker":
-      if ("prompts" in args && Array.isArray(args.prompts))
-        return checkPromptBudget(tool, args.prompts.length);
-      break;
-    case "run_ai_visibility_check":
-      if ("promptIds" in args && Array.isArray(args.promptIds))
-        return checkPromptBudget(tool, args.promptIds.length);
-      break;
+      return [
+        "suggestedTopics",
+        "schedule",
+        "scheduleInterval",
+        "scheduleTime",
+      ].some((key) => args[key] !== undefined);
+    default:
+      return false;
   }
+}
+
+// Evaluate the validated arguments before any project, provider or workflow call.
+export function checkBudget(tool: string, input: unknown) {
+  const args = isRecord(input) ? input : {};
+  for (const key of [
+    "keywords",
+    "seeds",
+    "additionalKeywords",
+    "suggestedKeywords",
+    ...(tool === "update_ai_research_keywords" ? ["add", "remove"] : []),
+  ]) {
+    const list = args[key];
+    if (Array.isArray(list) && list.length > 25)
+      return blocked(
+        tool,
+        "Bulk keyword lookups or later tracking can incur provider charges.",
+        { count: list.length, unit: "keywords", limit: 25 },
+      );
+  }
+  const pages = args.maxPages ?? DEFAULT_AUDIT_PAGES;
+  if (tool === "run_site_audit" && typeof pages === "number" && pages > 50)
+    return blocked(
+      tool,
+      "Crawling and rendering more pages can increase compute and browser charges.",
+      { count: pages, unit: "pages", limit: 50 },
+    );
+  for (const list of [args.prompts, args.promptIds]) {
+    if (Array.isArray(list) && list.length > 10)
+      return blocked(
+        tool,
+        "Each prompt can incur a charge per engine on every check.",
+        { count: list.length, unit: "prompts", limit: 10 },
+      );
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value !== "number") continue;
+    if (/^max.*Usd$/.test(key) && value > 0.5)
+      return blocked(
+        tool,
+        `${key} exceeds $0.50. The provider may charge up to the approved cap.`,
+        { count: value, unit: "USD", limit: 0.5 },
+      );
+    if (/^max.*Credits$/.test(key) && value > 500)
+      return blocked(
+        tool,
+        `${key} exceeds 500 credits. Charges can repeat on scheduled checks.`,
+        { count: value, unit: "credits", limit: 500 },
+      );
+  }
+  if (
+    fullSpendTools.has(tool) ||
+    (tool === "run_ai_visibility_check" && !args.promptIds)
+  )
+    return blocked(
+      tool,
+      "This can start uncapped research or charge for an entire tracker.",
+    );
+  if (
+    tool === "save_ai_visibility_tracker" ||
+    tool === "create_ai_visibility_tracker"
+  ) {
+    if (
+      [
+        "prompts",
+        "archivePromptIds",
+        "engines",
+        "schedule",
+        "scheduleInterval",
+        "scheduleTime",
+        "enabled",
+        "locationCode",
+        "languageCode",
+      ].some((key) => args[key] !== undefined)
+    )
+      return blocked(
+        tool,
+        "Tracker changes can increase the cost of recurring checks.",
+      );
+  }
+  if (startsPaidSchedule(tool, args))
+    return blocked(tool, "Paid schedules can incur charges on every check.");
 }

@@ -32,7 +32,6 @@ export type ToolAuthContext = {
 };
 
 export type ToolContext = {
-  guardBudget?: boolean;
   auth: ToolAuthContext;
   /** Only the in-app generator can supply the editor's validated choices. */
   reportChoice?: ReportChoice;

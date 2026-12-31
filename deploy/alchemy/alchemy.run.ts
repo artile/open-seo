@@ -228,6 +228,22 @@ const resolveServiceTokenIds = (accountId: string) =>
     return [...resolved];
   });
 
+// Keep the hosted domains unchanged. A custom self-host domain must be
+// the sole public endpoint, with workers.dev and version previews disabled.
+const publicEndpoints = (
+  prod: boolean,
+  staffHost: string,
+  customDomain: string,
+) => {
+  if (prod)
+    return {
+      domain: ["app.openseo.so", "www.app.openseo.so", staffHost].filter(
+        Boolean,
+      ),
+    };
+  return customDomain ? { domain: customDomain, url: false } : {};
+};
+
 const accessScopeHint =
   " (if this is a permissions error, re-run `pnpm alchemy login deploy/alchemy/alchemy.run.ts --configure`, answer yes to “Customize OAuth scopes?”, and select access:write alongside the defaults)";
 
@@ -276,13 +292,11 @@ const resolveSelfHostAccess = (
     }
     const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;
 
-    // The workers.dev subdomain names both the Access application's hostname
-    // (which must exist before the Worker resource does) and an auto-created
-    // Zero Trust team.
-    const subdomain = yield* resolveWorkersSubdomain(
-      workersSubdomain,
-      accessScopeHint,
-    );
+    // A custom hostname with an existing team needs no workers.dev lookup.
+    const subdomain =
+      customDomain && teamDomain
+        ? ""
+        : yield* resolveWorkersSubdomain(workersSubdomain, accessScopeHint);
 
     if (!teamDomain) {
       const organization = yield* ZeroTrust.listOrganizationsForAccount({
@@ -336,8 +350,7 @@ const resolveSelfHostAccess = (
         applicationId: "SelfHostAccess",
         policyName: `open-seo ${stage} self-host users`,
         applicationName: `open-seo ${stage}`,
-        domain: `${workerName(stage)}.${subdomain}`,
-        extraDomain: customDomain || undefined,
+        domain: customDomain || `${workerName(stage)}.${subdomain}`,
         emails: allowedEmails,
         serviceTokenIds: yield* resolveServiceTokenIds(accountId),
         managedOAuth: true,
@@ -421,6 +434,9 @@ const resolveWorkerLimits = (stage: string, selfHost: boolean) =>
 const dataEnv = {
   ACCESS_ALLOWED_SERVICE_TOKENS: optionalVar("ACCESS_ALLOWED_SERVICE_TOKENS"),
   OPENSEO_MCP_SOFT_BUDGET_GUARD: optionalVar("OPENSEO_MCP_SOFT_BUDGET_GUARD"),
+  OPENSEO_BUDGET_APPROVAL_SECRET: optionalSecret(
+    "OPENSEO_BUDGET_APPROVAL_SECRET",
+  ),
   // AUTH_MODE, DATABASE_PROVIDER, BETTER_AUTH_URL, TEAM_DOMAIN, POLICY_AUD,
   // and OPENSEO_OPERATOR_SECRET are stage-dependent and set in the stack body
   // below, which also replaces an unset BETTER_AUTH_SECRET in password mode.
@@ -674,10 +690,7 @@ export default Alchemy.Stack(
       : {};
     const app = yield* Cloudflare.Worker("open-seo", {
       name: workerName(stage),
-      // Prod serves the real domains; the zone is inferred from the hostname.
-      domain: prod
-        ? ["app.openseo.so", "www.app.openseo.so", staffHost].filter(Boolean)
-        : customDomain || undefined,
+      ...publicEndpoints(prod, staffHost, customDomain),
       // Prebuilt worker from `vite build` (@cloudflare/vite-plugin). The entry
       // exports the DO + WorkflowEntrypoint classes (re-exported by
       // src/server.ts), which `bundle: false` requires. Sibling chunks under

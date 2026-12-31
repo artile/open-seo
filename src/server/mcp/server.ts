@@ -3,7 +3,11 @@ import {
   type StandardSchemaWithJSON,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { checkBudget } from "./budget-guard";
+import {
+  checkBudget,
+  verifyBudgetApproval,
+  type BudgetGuard,
+} from "./budget-guard";
 import { createMcpToolContext, type McpProps } from "@/server/mcp/context";
 import { objectSchema } from "@/server/mcp/output-schemas";
 import { memoizeJsonSchema } from "@/server/mcp/json-schema-memo";
@@ -77,8 +81,11 @@ function registerOpenSeoTool<
   tool: OpenSeoToolDefinition<Input, Output>,
   authProps: McpProps,
   supportsApps: boolean,
-  guardBudget: boolean,
+  guardBudget?: BudgetGuard,
 ) {
+  const originalArgs = guardBudget?.header
+    ? new WeakMap<object, unknown>()
+    : undefined;
   const widgetSource = widgetToolName.safeParse(tool.name);
   const schemas = toolSchemas(tool, !supportsApps && widgetSource.success);
   const handler = instrumentMcpToolHandler(
@@ -97,6 +104,7 @@ function registerOpenSeoTool<
         tool.name,
         schemas.inputSchema,
         authProps,
+        originalArgs,
       ),
       outputSchema: schemas.outputSchema,
     },
@@ -104,8 +112,17 @@ function registerOpenSeoTool<
       const toolContext = createMcpToolContext(context, authProps);
       if (guardBudget) {
         const rejection = checkBudget(tool.name, args);
-        if (rejection) return rejection;
-        toolContext.guardBudget = true;
+        if (rejection) {
+          if (!args || typeof args !== "object" || !originalArgs?.has(args))
+            return rejection;
+          const approved = await verifyBudgetApproval({
+            ...guardBudget,
+            userId: toolContext.auth.userId,
+            toolName: tool.name,
+            args: originalArgs.get(args),
+          });
+          if (!approved) return rejection;
+        }
       }
       const result = await handler(
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- args were validated against the tool's own inputSchema just above
@@ -126,7 +143,7 @@ function registerOpenSeoTool<
 export function createOpenSeoMcpServer(
   authProps: McpProps,
   supportsApps = false,
-  guardBudget = false,
+  guardBudget?: BudgetGuard,
 ) {
   const server = new McpServer(
     {
@@ -153,11 +170,8 @@ export function createOpenSeoMcpServer(
       // Bounds schema validation work per tools/call (GHSA-46jr-4wx8-v453).
       // The largest real input is a 2,000-keyword list, far under this.
       maxToolInputElements: 20_000,
-      // ChatGPT's directory review keeps serving the last approved
-      // instructions until a change passes, and this is the approved text.
-      // Edit it only alongside a planned review.
       instructions:
-        "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 2,000 credits. OpenSEO cannot purchase credits or charge cards. Explain unsupported purchase requests without promoting subscriptions, upgrades or credit purchases, or directing users to checkout.",
+        "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 500 credits ($0.50). Bulk work, uncapped research and recurring charges may require signed approval for each call. OpenSEO cannot purchase credits or charge cards. Explain unsupported purchase requests without promoting subscriptions, upgrades or credit purchases, or directing users to checkout.",
     },
   );
 

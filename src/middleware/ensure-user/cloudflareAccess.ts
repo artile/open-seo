@@ -49,9 +49,15 @@ export async function resolveCloudflareAccessContext(
       audience: policyAud,
     });
   } catch (error) {
-    // The classified AppError carries operator guidance; log the raw jose
-    // error too, since it is the only place the underlying cause survives.
-    console.error("Cloudflare Access token verification failed:", error);
+    // JOSE errors can include the JWT payload. Only log safe diagnostics.
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? error.code
+        : undefined;
+    console.error("Cloudflare Access token verification failed", {
+      name: error instanceof Error ? error.name : "Error",
+      code: typeof code === "string" ? code : undefined,
+    });
 
     throw classifyAccessVerificationError(error);
   }
