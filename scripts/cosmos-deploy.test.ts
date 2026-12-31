@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { z } from "zod";
+import { verifyBudgetApproval } from "../src/server/mcp/budget-guard";
 
 // Replace pnpm for every step. This test never loads the stack or contacts
 // Cloudflare, even when exercising the --deploy branch.
@@ -116,3 +118,123 @@ fi
     }
   },
 );
+
+// Mock curl answers every Cloudflare and treg URL. It rejects a secret in argv,
+// a readable token file and any Cloudflare write.
+it.each([
+  { name: "ready", d1: 200, cap: 2_000_000, status: 0 },
+  { name: "blocked", d1: 401, cap: 0, status: 1 },
+])(
+  "check-permissions keeps secrets private and cleans up: $name",
+  ({ d1, cap, status }) => {
+    const root = mkdtempSync(join(tmpdir(), "cosmos-check-test-"));
+    try {
+      writeFileSync(
+        join(root, "curl"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do [[ "$arg" != *test-secret* ]] || exit 2; done
+[[ $1 == -q ]] || exit 4
+cfg="" out="" url="" data=""
+while (( $# > 0 )); do
+  case "$1" in
+    -K) cfg="$2"; shift 2 ;;
+    -o) out="$2"; shift 2 ;;
+    -d) data="$2"; shift 2 ;;
+    -w|-H|--max-time) shift 2 ;;
+    -q|-sS) shift ;;
+    -*) exit 5 ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[[ $(stat -c %a "$cfg" 2>/dev/null || stat -f %Lp "$cfg") == 600 ]]
+[[ -z $data || $url == https://treg.to/mcp/ ]] || exit 6
+code=200
+case "$url" in
+  */d1/database) code=${d1}
+    body='{"success":true,"result":[]}'
+    (( code == 200 )) || body='{"success":false,"errors":[{"code":10000}]}' ;;
+  */tokens/verify) body='{"success":true,"result":{"status":"active"}}' ;;
+  */access/service_tokens*) body='{"success":true,"result":[{"id":"uuid-1","client_id":"test-secret.access"}]}' ;;
+  */zones\\?*) body='{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}' ;;
+  https://treg.to/mcp/) body='{"result":{"structuredContent":{"balance_micro":1000000,"holds_micro":0,"identity":"agent@example.invalid"}}}' ;;
+  https://treg.to/usage/me) body='{"daily_spend_cap_micro":${cap}}' ;;
+  *) body='{"success":true,"result":[]}' ;;
+esac
+printf '%s' "$body" >"$out"
+printf '%s' "$code"
+`,
+        { mode: 0o700 },
+      );
+      const ready = status === 0;
+      const result = spawnSync("bash", ["deploy/cosmos/check-permissions.sh"], {
+        encoding: "utf8",
+        env: {
+          // Required by the generated Cloudflare ProcessEnv type.
+          DATAFORSEO_API_KEY: "",
+          PORT: "",
+          LOOPS_TRANSACTIONAL_VERIFY_EMAIL_ID: "",
+          LOOPS_TRANSACTIONAL_RESET_PASSWORD_ID: "",
+          HOME: root,
+          TMPDIR: root,
+          // The real node, not a version-manager shim that reads HOME.
+          PATH: `${root}:${dirname(process.execPath)}:${process.env.PATH}`,
+          COSMOS_CLOUDFLARE_ACCOUNT_ID: "1494c6f692bcb718f1c942d6801e83fe",
+          COSMOS_CLOUDFLARE_API_TOKEN: "test-secret",
+          TREG_API_KEY: "test-secret",
+          OPTIMUS_DESK_OPERATOR_EMAILS: "test-secret@example.invalid",
+          OPENSEO_BUDGET_APPROVAL_SECRET: ready
+            ? "test-secret-test-secret-test-secret"
+            : "",
+          ACCESS_SERVICE_TOKEN_IDS: "uuid-1",
+          ACCESS_ALLOWED_SERVICE_TOKENS: "test-secret.access",
+        },
+      });
+      expect(result.status).toBe(status);
+      expect(result.stdout + result.stderr).not.toContain("test-secret");
+      for (const problem of [
+        "OPENSEO_BUDGET_APPROVAL_SECRET: missing",
+        "add Account → D1:Edit",
+        "treg daily spend limit: $0/day",
+      ]) {
+        expect(result.stdout.includes(problem)).toBe(!ready);
+      }
+      expect(readdirSync(root)).toEqual(["curl"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+// Answer fetch with the server's real verifier, so the script's signature
+// format cannot drift from the server.
+it("smoke-approval sees the server guard block replay and expiry", async () => {
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    const { params } = JSON.parse(z.string().parse(init.body));
+    const approved = await verifyBudgetApproval({
+      header: new Headers(init.headers).get("X-OpenSEO-Budget-Approval"),
+      secret: "test-secret",
+      userId: "cf-service-token:client.access",
+      toolName: params.name,
+      args: params.arguments,
+    });
+    return Response.json({
+      result: approved ? {} : "BUDGET_CONFIRMATION_REQUIRED",
+    });
+  });
+  vi.stubEnv("OPENSEO_CF_ACCESS_CLIENT_ID_ROOT", "client.access");
+  vi.stubEnv("OPENSEO_CF_ACCESS_CLIENT_SECRET_ROOT", "test-secret");
+  vi.stubEnv("OPENSEO_BUDGET_APPROVAL_SECRET", "test-secret");
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+  await import("../deploy/cosmos/smoke-approval.mjs");
+
+  expect(log.mock.calls.flat()).toEqual([
+    "PASS  signed call passes the guard",
+    "PASS  replay is blocked",
+    "PASS  expired approval is blocked",
+  ]);
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  log.mockRestore();
+});

@@ -4,6 +4,10 @@
 `open-seo` на етапі `selfhost`. Увімкни R2, піддомен workers.dev і Zero Trust.
 Для аудиту й перевірок видимості в ШІ потрібен Workers Paid.
 
+**Оператор:** покрокові права, секрети й деплой —
+[`SETUP-CHECKLIST.md`](./SETUP-CHECKLIST.md). Готовність перевіряє
+`spark run -- deploy/cosmos/check-permissions.sh` (тільки читання).
+
 ## Межі першого етапу
 
 **Тільки для внутрішніх задач** — `root`, `coop MR`, `coop SALES`, `citata.ai`.
